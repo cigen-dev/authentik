@@ -1,0 +1,973 @@
+# authentik's CI. cigen (https://github.com/DocSpring/cigen) generates .github/workflows/ci-main.yml,
+# ci-outpost.yml, ci-web.yml and ci-docs.yml from this file: edit it, then run `cigen generate`.
+#
+# Each job lists the files it reads (`inputs`). A planner job at the start of each workflow hashes them, and a
+# job whose hash already passed on this repository is skipped. Jobs with no `inputs` always run.
+# Each workflow ends with a cigen_gate_<workflow> job: the check to require. It fails when a job failed, was
+# cancelled or skipped without a reason, and records the passes.
+
+provider: github
+# Named sets of files, used in the jobs' `inputs`.
+input_groups:
+  python:
+    include: [authentik/**, lifecycle/**, blueprints/**, locale/**, schemas/**, packages/ak-guardian/**, packages/django-channels-postgres/**,
+      packages/django-dramatiq-postgres/**, packages/django-postgres-cache/**, /manage.py, /pyproject.toml, /uv.lock,
+      /Makefile, /internal/constants/VERSION, /web/robots.txt, /web/security.txt]
+    exclude: ['**/*.md', lifecycle/container/**]
+  test_support: [tests/*.py, /tests/compose.yml, tests/geoip/**]
+  python_sources: [authentik/**/*.py, packages/**/*.py, tests/**/*.py, scripts/**/*.py, lifecycle/**/*.py, /pyproject.toml,
+    /uv.lock, /Makefile]
+  go: [cmd/**, internal/**, packages/client-go/**, /web/static.go, /web/static_outpost.go, /web/robots.txt, /web/security.txt,
+    web/authentik/**, /authentik/lib/config.go, /authentik/lib/default.yml, /go.mod, /go.sum, /schema.yml]
+  rust: [src/**, packages/ak-axum/**, packages/ak-common/**, packages/client-rust/**, /build.rs, /Cargo.toml, /Cargo.lock,
+    /rust-toolchain.toml, .cargo/**]
+  js_root:
+    include: [packages/client-ts/**, packages/docusaurus-config/**, packages/esbuild-plugin-live-reload/**, packages/fonts/**,
+      packages/geo/**, packages/logger-js/**, packages/oxfmt-config/**, packages/oxlint-config/**, packages/theme/**,
+      packages/tsconfig/**, lifecycle/aws/**, /package.json, /pnpm-lock.yaml, /pnpm-workspace.yaml, /.npmrc, /.nvmrc]
+    exclude: ['**/*.md']
+  web: {include: [web/**, /schema.yml], exclude: [web/*.go, '**/*.md']}
+  website:
+    include: [website/**, /SECURITY.md, /lifecycle/container/compose.yml]
+templates:
+  ak:
+    github: {runs-on: ubuntu-26.04}
+    env:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+services:
+  s3:
+    image: docker.io/zenko/cloudserver
+    environment:
+      REMOTE_MANAGEMENT_DISABLE: '1'
+      SCALITY_ACCESS_KEY_ID: accessKey1
+      SCALITY_SECRET_ACCESS_KEY: secretKey1
+    ports: ['8020:8000']
+  registry: {image: 'registry:2', ports: ['5000:5000']}
+# Steps shared by several jobs.
+commands:
+  python_setup:
+    steps:
+    - name: Cleanup apt
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/google-chrome.list
+        sudo apt-get remove --purge man-db
+    - uses: gerlero/apt-install@c0fa73fe5c4a22deecf6d629565be92a15dd2026
+      with:
+        packages: libpq-dev openssl libxmlsec1-dev pkg-config gettext libclang-dev libkadm5clnt-mit12 libkadm5clnt7t64-heimdal
+          libkrb5-dev krb5-kdc krb5-user krb5-admin-server
+        update: true
+        upgrade: false
+        install-recommends: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      with: {python-version-file: pyproject.toml}
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with: {enable-cache: true}
+    - {run: uv sync --all-extras --dev --locked}
+    - name: Generate config
+      run: |
+        printf "log_level: debug\nsecret_key: %s\n" "$(openssl rand -hex 25)" > local.env.yml
+  go_setup:
+    steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      with: {go-version-file: go.mod}
+  web_stubs:
+    steps:
+    - name: Create required files
+      run: |
+        mkdir -p web/dist/standalone/loading
+        echo empty > web/robots.txt
+        echo empty > web/security.txt
+        echo empty > web/dist/standalone/loading/startup.html
+  migrate: {steps: [{run: uv run make migrate}]}
+
+workflows:
+  ci-main:
+    skip: planner
+    github:
+      name: CI - Main
+      on:
+        push: {branches: [main, next, version-*]}
+        pull_request: {branches: [main, version-*]}
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/version-') && github.ref != 'refs/heads/main'
+          && github.ref != 'refs/heads/next' }}
+      permissions: {contents: read, id-token: write}
+    jobs:
+      lint_python:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python_sources']
+        matrix: {tool: [bandit, black, ruff, mypy]}
+        steps: [python_setup, web_stubs, {run: 'make ci-lint-${{ matrix.tool }}'}]
+      lint_locales:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python', /locales.yaml, /scripts/locales.py, web/xliff/**, /web/lit-localize.json, /web/src/common/ui/locale/definitions.ts,
+          /.github/transifex.yml]
+        steps: [python_setup, {run: make ci-lint-locales}]
+      lint_pending_migrations:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python']
+        modules:
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        steps: [python_setup, web_stubs, {run: make ci-lint-pending-migrations}]
+      lint_spellcheck:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['**']
+        modules: [node]
+        steps: [{run: make ci-lint-spellcheck}]
+      lint_catalogs:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@js_root', '**/pnpm-workspace.yaml', '**/package.json', scripts/node/**]
+        modules: [node]
+        steps: [{run: make ci-lint-catalogs}]
+      lint_oxlint_fixtures:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@js_root']
+        modules: [node]
+        steps: [{run: make ci-lint-oxlint-fixtures}]
+      lint_rust:
+        extends: [ak]
+        toolchains: [rust]
+        inputs: ['@rust']
+        matrix: {tool: [cargo-deny, cargo-machete, clippy]}
+        modules: [rust]
+        steps:
+        - web_stubs
+        - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814
+          with: {tool: cargo-deny cargo-machete}
+        - {run: 'make ci-lint-${{ matrix.tool }}'}
+      lint_rustfmt:
+        extends: [ak]
+        toolchains: [rust]
+        inputs: [src/**/*.rs, packages/**/*.rs, /.cargo/rustfmt.toml, /Makefile]
+        steps: [{run: make ci-lint-rustfmt}]
+        modules: [{rust: {toolchain: nightly, components: [rustfmt]}}]
+      lint_migrations:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python', /.github/actions/prev-stable/action.yml]
+        github: {}
+        modules:
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        steps:
+        - python_setup
+        - web_stubs
+        - {id: prev-stable, uses: ./.github/actions/prev-stable}
+        - run: make ci-lint-migrations
+          env: {MIGRATIONS_BASE: '${{ steps.prev-stable.outputs.tag }}'}
+        checkout: {fetch-depth: 0}
+      test_gen:
+        extends: [ak]
+        toolchains: [python, node, go, rust]
+        inputs: ['@python', '@js_root', '@go', '@rust', /schema.yml, /scripts/api_filter_schema.py]
+        modules:
+        - node
+        - go
+        - {rust: {toolchain: nightly, components: [rustfmt]}}
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        steps:
+        - python_setup
+        - {run: make migrate gen-build}
+        - {run: make gen-clients}
+        - run: git diff --exit-code -- schema.yml blueprints/schema.json packages/client-go packages/client-rust
+            packages/client-ts
+      test_migrations:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python']
+        modules:
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        steps: [python_setup, {run: uv run python -m lifecycle.migrate}]
+      test_unittest:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python', '@test_support']
+        matrix:
+          psql: [14-alpine, 18-alpine]
+          run_id: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+        modules:
+        - services:
+            postgres:
+              version: ${{ matrix.psql }}
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        env:
+          CI_RUN_ID: ${{ matrix.run_id }}
+          CI_TOTAL_RUNS: '10'
+          CI_TEST_SEED: ${{ github.run_id }}
+        github: {timeout-minutes: 30}
+        steps:
+        - python_setup
+        - {run: uv run make ci-test}
+        - uses: ./.github/actions/test-results
+          if: ${{ always() }}
+          with: {flags: unit}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      test_migrations_from_stable:
+        checkout: {fetch-depth: 0}
+        env:
+          AUTHENTIK_MIGRATIONS__DANGEROUSLY_ALLOW_MULTIPLE_MAJOR_VERSION_UPGRADES: 'true'
+        extends: [ak]
+        github:
+          name: test-migrations-from-stable - PostgreSQL ${{ matrix.psql }} - Run ${{ matrix.run_id }}/10
+          strategy:
+            fail-fast: false
+            matrix:
+              psql: [14-alpine, 18-alpine]
+              run_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+          timeout-minutes: 30
+        steps:
+        - {id: prev-stable, uses: ./.github/actions/prev-stable}
+        - name: checkout stable
+          run: |
+            set -e -o pipefail
+
+            cp -R .github ..
+            cp -R scripts ..
+
+            mkdir -p ../packages
+            cp -R packages/logger-js ../packages/logger-js
+
+            git checkout ${{ steps.prev-stable.outputs.tag }}
+
+            rm -rf .github/ scripts/ packages/logger-js/
+            mv ../.github ../scripts .
+            mv ../packages/logger-js ./packages/
+        - name: Setup authentik env (stable)
+          uses: ./.github/actions/setup
+          with:
+            dependencies: system,python,runtime
+            postgresql_version: ${{ matrix.psql }}
+            save-uv-cache: 'false'
+        - name: run migrations to stable
+          run: |
+            docker ps
+            docker logs setup-postgresql-1
+            uv run python -m lifecycle.migrate
+        - name: checkout current code
+          run: |
+            set -x
+            git fetch
+            git reset --hard HEAD
+            git clean -d -fx .
+            git checkout $GITHUB_SHA
+        - name: Setup authentik env (ensure latest deps are installed)
+          uses: ./.github/actions/setup
+          with: {postgresql_version: '${{ matrix.psql }}'}
+        - name: migrate to latest
+          run: |
+            uv run python -m lifecycle.migrate
+        - env:
+            AUTHENTIK_POSTGRESQL__TEST__NAME: authentik
+            CI_RUN_ID: ${{ matrix.run_id }}
+            CI_TEST_SEED: ${{ github.run_id }}
+            CI_TOTAL_RUNS: '10'
+          name: run tests
+          run: |
+            uv run make ci-test
+        - if: ${{ always() }}
+          uses: ./.github/actions/test-results
+          with: {flags: unit-migrate}
+      test_integration:
+        extends: [ak]
+        toolchains: [python]
+        inputs: ['@python', '@test_support', tests/integration/**]
+        modules:
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        github: {timeout-minutes: 30}
+        steps:
+        - python_setup
+        - {uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376}
+        - run: |
+            uv run coverage run manage.py test tests/integration
+            uv run coverage combine
+            uv run coverage xml
+        - uses: ./.github/actions/test-results
+          if: ${{ always() }}
+          with: {flags: integration}
+      test_openid_conformance:
+        extends: [ak]
+        toolchains: [python, node]
+        inputs: ['@python', '@web', '@js_root', '@test_support', tests/openid_conformance/**, tests/e2e/compose.yml]
+        matrix:
+          suite: [oidc_basic, oidc_config, oidc_implicit, oidc_rp_initiated, oidc_frontchannel, oidc_backchannel,
+            ssf_transmitter]
+        modules:
+        - node
+        - {node: {path: web}}
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        env: {COMPOSE_PROFILES: selenium, NODE_ENV: production}
+        github: {timeout-minutes: 30}
+        steps:
+        - python_setup
+        - {run: docker compose -f tests/e2e/compose.yml up -d --quiet-pull}
+        - run: docker compose -f tests/openid_conformance/compose.yml up -d --quiet-pull --wait
+        - {run: pnpm run build, working-directory: web}
+        - {run: 'pnpm run build:sfe', working-directory: web}
+        - run: |
+            uv run coverage run manage.py test tests/openid_conformance/test_${{ matrix.suite }}.py
+            uv run coverage combine
+            uv run coverage xml
+        - name: Selenium logs
+          if: ${{ failure() }}
+          env: {COMPOSE_PROFILES: selenium}
+          run: docker compose -f tests/e2e/compose.yml logs chromium
+        - uses: ./.github/actions/test-results
+          if: ${{ always() }}
+          with: {flags: conformance}
+        - if: ${{ !cancelled() }}
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with:
+            name: conformance-certification-${{ matrix.suite }}
+            path: tests/openid_conformance/exports/
+      test_rust:
+        extends: [ak]
+        toolchains: [rust, python]
+        inputs: ['@rust', '@python']
+        modules:
+        - rust
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        github: {timeout-minutes: 30}
+        steps:
+        - python_setup
+        - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814
+          with: {tool: cargo-llvm-cov nextest}
+        - migrate
+        - web_stubs
+        - run: |
+            cargo llvm-cov --no-report nextest --workspace
+            cargo llvm-cov report --codecov --output-path target/llvm-cov-target/rust.json
+        - uses: ./.github/actions/test-results
+          if: ${{ always() }}
+          with: {files: target/llvm-cov-target/rust.json, flags: rust}
+        - if: ${{ !cancelled() }}
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with: {name: test-rust, path: target/llvm-cov-target/rust.json}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      build_compute_tags:
+        extends: [ak]
+        github:
+          outputs:
+            safe-branch-name: ${{ steps.compute-tags.outputs.safe-branch-name }}
+            tag-full: ${{ steps.compute-tags.outputs.tag-full }}
+            tag-branch: ${{ steps.compute-tags.outputs.tag-branch }}
+            tag-flux: ${{ steps.compute-tags.outputs.tag-flux }}
+        steps: [{id: compute-tags, uses: ./.github/actions/compute-container-tags}]
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      build:
+        needs: [build_compute_tags]
+        github:
+          permissions: {packages: write, contents: read}
+          strategy:
+            fail-fast: false
+            matrix:
+              include:
+              - {name: server, dockerfile: Dockerfile}
+              - name: server
+                dockerfile: Dockerfile
+                target: distroless
+                tag-suffix: -distroless
+              - {name: proxy, dockerfile: proxy.Dockerfile}
+              - {name: ldap, dockerfile: ldap.Dockerfile}
+              - {name: radius, dockerfile: radius.Dockerfile}
+              - {name: rac, dockerfile: rac.Dockerfile}
+          uses: ./.github/workflows/_reusable-container-build.yml
+          secrets: inherit
+          with:
+            ref: ${{ github.ref }}
+            image-name: ${{ matrix.name }}
+            image-dockerfile: lifecycle/container/${{ matrix.dockerfile }}
+            image-target: ${{ matrix.target || '' }}
+            image-tag-suffix: ${{ matrix.tag-suffix || '' }}
+            image-build-args: |
+              GIT_BUILD_HASH=${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+            should-cache: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+              == github.repository) }}
+            cache-suffix: -${{ needs.build_compute_tags.outputs.safe-branch-name }}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      test_e2e:
+        extends: [ak]
+        github:
+          name: test-e2e (${{ matrix.job.name }})
+          strategy:
+            fail-fast: false
+            matrix:
+              job:
+              - glob: tests/e2e/test_provider_proxy*
+                name: proxy
+                profiles: selenium
+              - glob: tests/e2e/test_provider_oauth2* tests/e2e/test_source_oauth*
+                name: oauth
+                profiles: selenium
+              - glob: tests/e2e/test_provider_oidc*
+                name: oauth-oidc
+                profiles: selenium
+              - glob: tests/e2e/test_provider_saml* tests/e2e/test_source_saml*
+                name: saml
+                profiles: selenium
+              - glob: tests/e2e/test_provider_ldap* tests/e2e/test_source_ldap*
+                name: ldap
+              - {glob: tests/e2e/test_provider_rac*, name: rac, profiles: selenium}
+              - glob: tests/e2e/test_provider_ws_fed*
+                name: ws-fed
+                profiles: selenium
+              - {glob: tests/e2e/test_provider_radius*, name: radius}
+              - {glob: tests/e2e/test_source_scim*, name: scim}
+              - {glob: tests/e2e/test_flows*, name: flows, profiles: selenium}
+              - glob: tests/e2e/test_endpoints_*
+                name: endpoints
+                profiles: selenium
+          timeout-minutes: 30
+        needs: [build_compute_tags, build]
+        steps:
+        - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          with: {merge-multiple: true, pattern: container-build-*-amd64}
+        - name: Load Docker images
+          run: |
+            for image in proxy ldap radius rac; do
+              skopeo copy "oci-archive:container/${image}-amd64.oci.tar" "docker-daemon:ghcr.io/goauthentik/dev-${image}:${{ needs.build_compute_tags.outputs.tag-full }}"
+              skopeo copy "oci-archive:container/${image}-amd64.oci.tar" "docker-daemon:ghcr.io/goauthentik/dev-${image}:${{ needs.build_compute_tags.outputs.tag-branch }}"
+            done
+            rm -rf container/
+        - {name: Setup authentik env, uses: ./.github/actions/setup}
+        - env: {COMPOSE_PROFILES: '${{ matrix.job.profiles }}'}
+          name: Setup e2e env
+          run: |
+            docker compose -f tests/e2e/compose.yml up -d --quiet-pull
+        - {uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115}
+        - name: Pin pnpm store directory
+          run: |
+            echo "PNPM_HOME=${RUNNER_TEMP}/pnpm-home" >> "$GITHUB_ENV"
+            echo "npm_config_store_dir=${RUNNER_TEMP}/pnpm-home/store" >> "$GITHUB_ENV"
+        - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+          with:
+            cache: pnpm
+            cache-dependency-path: pnpm-lock.yaml
+            node-version-file: package.json
+        - {name: Install dependencies, run: pnpm install --frozen-lockfile}
+        - id: cache-web
+          if: contains(matrix.job.profiles, 'selenium')
+          uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          with:
+            key: ${{ runner.os }}-web-${{ hashFiles('web/package.json', 'web/pnpm-lock.yaml', 'pnpm-lock.yaml',
+              'web/src/**', 'web/packages/sfe/src/**') }}-b
+            path: web/dist
+        - env: {NODE_ENV: production}
+          if: steps.cache-web.outputs.cache-hit != 'true' && contains(matrix.job.profiles, 'selenium')
+          name: prepare web ui
+          run: |
+            pnpm install --frozen-lockfile
+            pnpm run build
+            pnpm run build:sfe
+          working-directory: web
+        - name: run e2e
+          run: |
+            uv run coverage run manage.py test ${{ matrix.job.glob }}
+            uv run coverage combine
+            uv run coverage xml
+        - env: {COMPOSE_PROFILES: selenium}
+          if: ${{ failure() && contains(matrix.job.profiles, 'selenium') }}
+          name: Selenium logs
+          run: docker compose -f tests/e2e/compose.yml logs chromium
+        - if: ${{ always() }}
+          uses: ./.github/actions/test-results
+          with: {flags: e2e}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      test_container:
+        extends: [ak]
+        github:
+          name: test-container - server${{ matrix.tag-suffix }}${{ matrix.fips && ' (FIPS)' || '' }} - Run ${{ matrix.run_id
+            }}/10
+          strategy:
+            fail-fast: false
+            matrix:
+              include: [{fips: true, tag-suffix: -distroless}]
+              run_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+              tag-suffix: ['', -distroless]
+          timeout-minutes: 30
+        needs: [build]
+        steps:
+        - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          with: {name: 'container-build-server${{ matrix.tag-suffix }}-amd64'}
+        - name: Load container image
+          run: |
+            skopeo copy "oci-archive:container/server${{ matrix.tag-suffix }}-amd64.oci.tar" "docker-daemon:authentik.invalid/goauthentik/server:ci${{ matrix.tag-suffix }}"
+            rm -rf container/
+        - env:
+            AUTHENTIK_COMPLIANCE__FIPS__ENABLED: ${{ matrix.fips }}
+            AUTHENTIK_IMAGE: authentik.invalid/goauthentik/server
+            AUTHENTIK_TAG: ci${{ matrix.tag-suffix }}
+            CI_RUN_ID: ${{ matrix.run_id }}
+            CI_TEST_SEED: ${{ github.run_id }}
+            CI_TOTAL_RUNS: '10'
+          name: Run tests in the server image
+          run: ./scripts/test_docker.sh
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      test_e2e_web:
+        extends: [ak]
+        needs: [build]
+        github:
+          name: test-e2e (web)
+          timeout-minutes: 60
+          permissions: {contents: read, pull-requests: write, id-token: write}
+        steps:
+        - name: Setup authentik env
+          uses: ./.github/actions/setup
+          with: {dependencies: node}
+        - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          with: {name: container-build-server-amd64}
+        - name: Push the built server image to the local registry
+          run: |
+            skopeo copy --dest-tls-verify=false \
+              "oci-archive:container/server-amd64.oci.tar" \
+              "docker://127.0.0.1:5000/server:e2e"
+        - name: Resolve Playwright version
+          id: playwright-version
+          working-directory: web
+          run: |
+            version=$(node -p "require('@playwright/test/package.json').version")
+            if [ -z "$version" ]; then
+              echo "Failed to resolve @playwright/test version" >&2
+              exit 1
+            fi
+            echo "version=${version}" >> "$GITHUB_OUTPUT"
+        - name: Cache Playwright browsers
+          id: playwright-cache
+          uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+          with:
+            path: ~/.cache/ms-playwright
+            key: ${{ runner.os }}-playwright-${{ steps.playwright-version.outputs.version }}
+        - name: Install Playwright browsers
+          working-directory: web
+          run: |
+            if [ "${{ steps.playwright-cache.outputs.cache-hit }}" = "true" ]; then
+              pnpm exec playwright install-deps chromium
+            else
+              pnpm exec playwright install --with-deps chromium
+            fi
+        - name: Start authentik
+          id: authentik
+          uses: goauthentik/action-setup-authentik@d6c4c8f677abc2a9839b855100ab6c56eddacab5
+          with:
+            version: 127.0.0.1:5000/server:e2e
+            blueprints_path: web/test/blueprints
+            cache: false
+            wait: true
+            enterprise_license: true
+        - name: Run Playwright tests
+          working-directory: web
+          env: {AK_TEST_RUNNER_PAGE_URL: '${{ steps.authentik.outputs.http_url }}'}
+          run: pnpm run test:e2e
+        - name: Upload Playwright HTML report
+          if: ${{ !cancelled() }}
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with:
+            name: playwright-report
+            path: web/playwright-report/
+            retention-days: 14
+            if-no-files-found: ignore
+        - name: Upload Playwright traces and videos
+          if: ${{ !cancelled() }}
+          uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with:
+            name: playwright-traces
+            path: web/test-results/
+            retention-days: 14
+            if-no-files-found: ignore
+        - name: Upload Playwright results to codecov
+          if: ${{ !cancelled() }}
+          uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+          with:
+            files: web/playwright-report/results.xml
+            flags: e2e-web
+            use_oidc: true
+            report_type: test_results
+        - name: Comment on PR
+          if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+            == github.repository }}
+          uses: ./.github/actions/comment-pr
+          with:
+            section: playwright
+            body: |
+              ## Playwright e2e
+
+              Download this run's HTML report and traces, then open the report:
+
+              ```shell
+              gh run download ${{ github.run_id }} -D playwright-artifacts
+              npx playwright show-report playwright-artifacts/playwright-report
+              ```
+        services: [registry]
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      publish:
+        extends: [ak]
+        github:
+          if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+            == github.repository) }}
+          permissions:
+            artifact-metadata: write
+            attestations: write
+            contents: read
+            id-token: write
+            packages: write
+          strategy:
+            fail-fast: false
+            matrix:
+              include:
+              - {name: server}
+              - {name: server, tag-suffix: -distroless}
+              - {name: proxy}
+              - {name: ldap}
+              - {name: radius}
+              - {name: rac}
+        needs: [build_compute_tags, build]
+        steps:
+        - uses: regclient/actions/regctl-installer@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32
+        - uses: regclient/actions/regctl-login@dd58ad94f76adb73d8ac1bf75ed25f01545d5b32
+        - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+          with:
+            password: ${{ secrets.GITHUB_TOKEN }}
+            registry: ghcr.io
+            username: ${{ github.actor }}
+        - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          with: {name: 'container-build-${{ matrix.name }}${{ matrix.tag-suffix }}'}
+        - id: publish
+          name: publish
+          run: |
+            regctl image import "ocidir://${{ matrix.name }}:${{ needs.build_compute_tags.outputs.tag-full }}" "container/${{ matrix.name }}${{ matrix.tag-suffix }}.oci.tar"
+            echo "digest=$(regctl image digest "ocidir://${{ matrix.name }}:${{ needs.build_compute_tags.outputs.tag-full }}")" >> "$GITHUB_OUTPUT"
+            regctl image import "ghcr.io/goauthentik/dev-${{ matrix.name }}:${{ needs.build_compute_tags.outputs.tag-full }}${{ matrix.tag-suffix }}" "container/${{ matrix.name }}${{ matrix.tag-suffix }}.oci.tar"
+            regctl image import "ghcr.io/goauthentik/dev-${{ matrix.name }}:${{ needs.build_compute_tags.outputs.tag-branch }}${{ matrix.tag-suffix }}" "container/${{ matrix.name }}${{ matrix.tag-suffix }}.oci.tar"
+            regctl image import "ghcr.io/goauthentik/dev-${{ matrix.name }}:${{ needs.build_compute_tags.outputs.tag-flux }}${{ matrix.tag-suffix }}" "container/${{ matrix.name }}${{ matrix.tag-suffix }}.oci.tar"
+        - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+          with:
+            push-to-registry: true
+            subject-digest: ${{ steps.publish.outputs.digest }}
+            subject-name: ghcr.io/goauthentik/dev-${{ matrix.name }}
+        after: [lint_python, lint_locales, lint_pending_migrations, lint_spellcheck, lint_catalogs, lint_oxlint_fixtures,
+          lint_rust, lint_rustfmt, lint_migrations, test_gen, test_migrations, test_migrations_from_stable, test_unittest,
+          test_integration, test_e2e, test_container, test_rust]
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      pr_comment:
+        extends: [ak]
+        github:
+          if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+            }}
+          permissions: {pull-requests: write}
+          timeout-minutes: 120
+        needs: [build_compute_tags, publish]
+        steps:
+        - name: Comment on PR
+          uses: ./.github/actions/comment-pr
+          with:
+            body: |
+              ## Installation instructions
+
+              <details>
+                <summary>Instructions for docker-compose</summary>
+
+                Add the following block to your `.env` file:
+
+                ```shell
+                AUTHENTIK_IMAGE=ghcr.io/goauthentik/dev-server
+                AUTHENTIK_TAG=${{ needs.build_compute_tags.outputs.tag-full }}
+                # Distroless image: AUTHENTIK_TAG=${{ needs.build_compute_tags.outputs.tag-full }}-distroless
+                AUTHENTIK_OUTPOSTS__CONTAINER_IMAGE_BASE=ghcr.io/goauthentik/dev-%(type)s:gh-%(build_hash)s
+                ```
+
+                Afterwards, run the upgrade commands from the latest release notes.
+              </details>
+              <details>
+                <summary>Instructions for Kubernetes</summary>
+
+                Add the following block to your `values.yml` file:
+
+                ```yaml
+                authentik:
+                    outposts:
+                        container_image_base: ghcr.io/goauthentik/dev-%(type)s:gh-%(build_hash)s
+                global:
+                    image:
+                        repository: ghcr.io/goauthentik/dev-server
+                        tag: ${{ needs.build_compute_tags.outputs.tag-full }}
+                        # Distroless image: tag: ${{ needs.build_compute_tags.outputs.tag-full }}-distroless
+                ```
+
+                Afterwards, run the upgrade commands from the latest release notes.
+              </details>
+            section: install
+  ci-outpost:
+    skip: planner
+    github:
+      name: CI - Outpost
+      on:
+        push: {branches: [main, next, version-*]}
+        pull_request: {branches: [main, version-*]}
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/version-') && github.ref != 'refs/heads/main'
+          && github.ref != 'refs/heads/next' }}
+    jobs:
+      outpost_lint:
+        extends: [ak]
+        toolchains: [go]
+        inputs: ['@go', /.github/golangci.yml]
+        steps:
+        - name: Create folder structure for go embeds
+          run: |
+            mkdir -p web/dist website/help
+            touch web/dist/test website/help/test
+        - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a
+          with:
+            args: --timeout 5000s --verbose --config .github/golangci.yml
+            skip-cache: true
+        modules: [go]
+      outpost_test:
+        extends: [ak]
+        toolchains: [go, python]
+        inputs: ['@go', '@python']
+        modules:
+        - go
+        - services:
+            postgres:
+              version: '16'
+              env:
+                POSTGRES_USER: authentik
+                POSTGRES_PASSWORD: EK-5jnKfjrGRm<77
+                POSTGRES_DB: authentik
+              port: default
+        services: [s3]
+        steps:
+        - python_setup
+        - migrate
+        - run: go test -timeout 0 -v -race -coverprofile=coverage.out -covermode=atomic -cover ./...
+      outpost_build:
+        extends: [ak]
+        toolchains: [go]
+        inputs: ['@go']
+        needs: [outpost_lint, outpost_test]
+        matrix: {type: [ldap, radius, rac], goarch: [amd64, arm64]}
+        env: {GOOS: linux, GOARCH: '${{ matrix.goarch }}', CGO_ENABLED: '0'}
+        github: {timeout-minutes: 120}
+        steps:
+        - run: go build -tags=outpost_static_embed -v -o ./authentik-outpost-${{ matrix.type }}_linux_${{ matrix.goarch
+            }} ./cmd/${{ matrix.type }}
+        modules: [go]
+  ci-web:
+    skip: planner
+    github:
+      name: CI - Web
+      on:
+        push: {branches: [main, next, version-*]}
+        pull_request: {branches: [main, version-*]}
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/version-') && github.ref != 'refs/heads/main'
+          && github.ref != 'refs/heads/next' }}
+    jobs:
+      web_lint:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@web', '@js_root']
+        modules: [node, {node: {path: web}}]
+        github: {timeout-minutes: 15}
+        steps:
+        - {run: 'pnpm run lint:check', working-directory: web}
+        - {run: pnpm run tsc, working-directory: web}
+        - {run: 'pnpm run format:check', working-directory: web}
+        - {run: pnpm run lit-analyse, working-directory: web}
+      web_build:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@web', '@js_root']
+        modules: [node, {node: {path: web}}]
+        env: {NODE_ENV: production}
+        github: {timeout-minutes: 15}
+        steps: [{run: pnpm run build, working-directory: web}]
+      web_test:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@web', '@js_root']
+        needs: [web_lint, web_build]
+        modules: [node, {node: {path: web}}]
+        github: {timeout-minutes: 30}
+        steps: [{run: pnpm exec vitest run --project "Unit Tests", working-directory: web}]
+  ci-docs:
+    skip: planner
+    github:
+      name: CI - Docs
+      on:
+        push: {branches: [main, next, version-*]}
+        pull_request: {branches: [main, version-*]}
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/version-') && github.ref != 'refs/heads/main'
+          && github.ref != 'refs/heads/next' }}
+    jobs:
+      docs_lint:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@website', '@js_root']
+        modules: [node, {node: {path: website}}]
+        steps: [{run: pnpm run check, working-directory: website}]
+        env: {NODE_ENV: production}
+      docs_build:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@website', '@js_root']
+        modules: [node, {node: {path: website}}]
+        steps: [{run: pnpm run build, working-directory: website}]
+        env: {NODE_ENV: production}
+      docs_build_integrations:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@website', '@js_root']
+        modules: [node, {node: {path: website}}]
+        steps: [{run: 'pnpm run build:integrations', working-directory: website}]
+        env: {NODE_ENV: production}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      docs_build_container:
+        extends: [ak]
+        github:
+          permissions: {packages: write, id-token: write, attestations: write}
+        steps:
+        - {id: compute-tags, uses: ./.github/actions/compute-container-tags}
+        - name: Set up QEMU
+          uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+        - name: Set up Docker Buildx
+          uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003
+        - name: Login to Container Registry
+          if: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+            == github.repository) }}
+          uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+          with:
+            registry: ghcr.io
+            username: ${{ github.repository_owner }}
+            password: ${{ secrets.GITHUB_TOKEN }}
+        - name: Build Docker Image
+          uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+          with:
+            file: website/Dockerfile
+            context: .
+            platforms: linux/amd64,linux/arm64
+            cache-from: type=registry,ref=ghcr.io/goauthentik/dev-docs:buildcache
+            cache-to: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+              == github.repository)) && 'type=registry,ref=ghcr.io/goauthentik/dev-docs:buildcache,mode=max' ||
+              '' }}
+            push: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+              == github.repository) }}
+            tags: |
+              ghcr.io/goauthentik/dev-docs:gh-${{ steps.compute-tags.outputs.tag-full }}
+              ghcr.io/goauthentik/dev-docs:gh-${{ steps.compute-tags.outputs.tag-branch }}
+              ghcr.io/goauthentik/dev-docs:gh-${{ steps.compute-tags.outputs.tag-flux }}
+        checkout: {ref: '${{ github.event.pull_request.head.sha }}'}
+      api_docs_lint:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@website', '@js_root']
+        modules: [node, {node: {path: website}}]
+        steps: [{run: pnpm run check, working-directory: website}]
+      api_docs_build:
+        extends: [ak]
+        toolchains: [node]
+        inputs: ['@website', '@js_root', /schema.yml]
+        modules: [node, {node: {path: website}}]
+        steps:
+        - {run: 'pnpm run build:api', working-directory: website}
+        - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          with: {name: api-docs, path: website/api/build, retention-days: 7}
+        env: {NODE_ENV: production}
+      # Passed through as before: no inputs, so the planner never skips it (its own `if` still applies).
+      api_docs_deploy:
+        extends: [ak]
+        needs: [api_docs_lint, api_docs_build]
+        steps:
+        - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          with: {name: api-docs, path: website/api/build}
+        - name: Deploy Netlify (Production)
+          working-directory: website/api
+          if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          env:
+            NETLIFY_SITE_ID: authentik-api-docs.netlify.app
+            NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          run: |
+            npx netlify deploy --no-build -d ./build --prod
+        - name: Deploy Netlify (Preview)
+          if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+          working-directory: website/api
+          env:
+            NETLIFY_SITE_ID: authentik-api-docs.netlify.app
+            NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          run: |
+            if [ -n "${NETLIFY_AUTH_TOKEN}" ]; then
+              npx netlify deploy --no-build -d ./build --alias=deploy-preview-${{ github.event.number }}
+            fi
+        modules: [node, {node: {path: website}}]
